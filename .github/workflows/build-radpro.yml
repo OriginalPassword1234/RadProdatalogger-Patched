@@ -1,0 +1,170 @@
+name: Build patched RadPro APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch original RadPro LogViewer v1.0.2
+        uses: actions/checkout@v4
+        with:
+          repository: mayrthom/RadPro-LogViewer
+          ref: v1.0.2
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Apply read-only USB compatibility patch
+        shell: bash
+        run: |
+          python3 - <<'PYTHON_PATCH'
+          #!/usr/bin/env python3
+          """Experimental RadPro LogViewer v1.0.2 patch. Run from the source root."""
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+          base = root / 'app/src/main/java/com/mayrthom/radprologviewer'
+          serial = base / 'serialPort/SerialPortManager.java'
+          ui = base / 'ui/DeviceInfoFragment.java'
+          gradle = root / 'app/build.gradle'
+
+          def replace_once(s, old, new):
+              if s.count(old) != 1:
+                  raise ValueError('Expected exactly one match: ' + old[:90])
+              return s.replace(old, new, 1)
+
+          def replace_section(s, start, end, new):
+              if s.count(start) != 1 or s.count(end) != 1:
+                  raise ValueError('Unexpected source layout: ' + start)
+              a, b = s.index(start), s.index(end)
+              if b <= a:
+                  raise ValueError('Unexpected method order')
+              return s[:a] + new + s[b:]
+
+          def patch_serial(s):
+              s = replace_once(s, r'(command + "\n")', r'(command + "\r\n")')
+              s = replace_once(s, '    public void send(String command) throws IOException {',
+                  '    public void send(String command) throws IOException {\n        if (!command.startsWith("GET ")) throw new IOException("Read-only test build");')
+              s = replace_once(s, '        send(command);\n        return read(timeout);',
+                  '        try {\n            send(command);\n            return read(timeout);\n        } catch (IOException e) {\n            throw new IOException(command + ": " + e.getMessage(), e);\n        }')
+              s = replace_section(s, '    public String read(int timeout)', '    public String sendAndRead(', r'''    public String read(int timeout) throws IOException {
+                  if (!connected) throw new IOException("Not connected");
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buffer = new byte[4096];
+                  long started = System.nanoTime();
+                  while (System.nanoTime() - started < 300_000_000_000L) {
+                      int n = usbSerialPort.read(buffer, timeout);
+                      if (n <= 0) throw new IOException("USB timeout: incomplete response (" + out.size() + " bytes)");
+                      for (int i = 0; i < n; i++) {
+                          if (buffer[i] == '\n') {
+                              String line = new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+                              if (!line.isEmpty()) return line;
+                              out.reset();
+                          } else {
+                              out.write(buffer[i]);
+                              if (out.size() > 16 * 1024 * 1024)
+                                  throw new IOException("USB response too large");
+                          }
+                      }
+                  }
+                  throw new IOException("USB response exceeded time limit");
+              }
+
+          ''')
+              # Keep the library's existing drain logic, but limit drain duration.
+              s = replace_once(s, '            while (len != 0) {\n                len = usbSerialPort.read(buffer, timeout);\n            }', '''            long started = System.nanoTime();
+                      while (len != 0) {
+                          if (System.nanoTime() - started > 3_000_000_000L)
+                              throw new IOException("USB input did not become idle");
+                          len = usbSerialPort.read(buffer, timeout);
+                      }''')
+              return s
+
+          def patch_ui(s):
+              s = replace_section(s, '    private Device getDevice()', '    private void checkTimeDiff(', r'''    private Device getDevice() throws Exception {
+                  String response = serialPortManager.sendAndRead("GET deviceId", 1500).trim();
+                  if (!response.startsWith("OK "))
+                      throw new java.io.IOException("deviceId: " + response);
+                  String[] fields = response.substring(3).split(";", -1);
+                  if (fields.length != 3 || fields[0].trim().isEmpty() ||
+                          fields[1].trim().isEmpty() || !fields[2].trim().matches("(?i)[0-9a-f]{8}|[0-9a-f]{24}"))
+                      throw new java.io.IOException("Invalid deviceId response: " + response);
+                  String sensitivity = serialPortManager.sendAndRead("GET tubeSensitivity", 1500).trim();
+                  if (!sensitivity.startsWith("OK "))
+                      throw new java.io.IOException("tubeSensitivity: " + sensitivity);
+                  float factor;
+                  try {
+                      factor = Float.parseFloat(sensitivity.substring(3).trim());
+                  } catch (NumberFormatException e) {
+                      throw new java.io.IOException("Invalid tubeSensitivity: " + sensitivity, e);
+                  }
+                  if (!(factor > 0) || Float.isInfinite(factor))
+                      throw new java.io.IOException("Invalid tubeSensitivity: " + sensitivity);
+                  return new Device(fields[0].trim(), fields[2].trim(), factor);
+              }
+          ''')
+              s = replace_once(s, '            statusText.setText("Connection failed: " + e.getMessage());', '''            disconnect();
+                      progressBar.setVisibility(View.GONE);
+                      statusText.setText("Connection failed: " + e.getMessage());''')
+              s = replace_once(s, '        viewResetBtn.setOnClickListener(v -> {\n            resetAndRead();\n        });', '        // Read-only test build: never offer to erase the device log.\n        viewResetBtn.setVisibility(View.GONE);')
+              s = replace_once(s, '                DataList dataList = new DataList(data, deviceInfo);\n                if(reset)\n                    serialPortManager.send("RESET datalog");', '''                if (!data.startsWith("OK ") || data.endsWith(";ERROR"))
+                              throw new java.io.IOException("Incomplete or invalid datalog response");
+                          DataList dataList = new DataList(data, deviceInfo);
+                          // No RESET command in this test build.''')
+              s = replace_once(s, '.setPositiveButton("Sync", (dialog, which) -> syncTime())',
+                  '.setPositiveButton("Continue without syncing", (dialog, which) -> enableButtons(true))')
+              s = replace_once(s, '                progressBar.setVisibility(View.GONE);\n                mainLooper.post(() ->{',
+                  '                mainLooper.post(() ->{')
+              return s
+
+          def main():
+              sources = [(serial, patch_serial), (ui, patch_ui), (gradle, lambda s: replace_once(s, 'applicationId "com.mayrthom.radprologviewer"', 'applicationId "com.mayrthom.radprologviewer.patched"'))]
+              sources.append((root / 'app/src/main/AndroidManifest.xml', lambda s: replace_once(s,
+                  'android:label="@string/app_name"', 'android:label="RadPro Patched"')))
+              # Validate every replacement before changing any file.
+              edits = [(p, fn(p.read_text(encoding='utf-8'))) for p, fn in sources]
+              for p, content in edits:
+                  p.write_text(content, encoding='utf-8')
+                  print('Patched:', p)
+              print('Done. Build with gradlew assembleDebug (Windows: gradlew.bat assembleDebug).')
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except (OSError, ValueError) as exc:
+                  sys.exit('Patch stopped: ' + str(exc))
+          PYTHON_PATCH
+          git diff --check
+          git diff --stat
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Compile installable APK
+        shell: bash
+        run: |
+          bash ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          mkdir -p output
+          cp app/build/outputs/apk/debug/app-debug.apk output/RadPro-Patched.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose output/RadPro-Patched.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RadPro-Patched-APK
+          path: output/RadPro-Patched.apk
+          if-no-files-found: error
+          retention-days: 14
